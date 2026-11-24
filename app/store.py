@@ -18,6 +18,8 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 
+from .alignment import MAX_CODEPOINTS, Alignment
+
 
 class DomainError(Exception):
     """领域错误，status_code 映射为 HTTP 状态码。"""
@@ -34,6 +36,14 @@ class NotFound(DomainError):
 
 
 class EvidenceMismatch(DomainError):
+    status_code = 409
+
+
+class InvalidInput(DomainError):
+    status_code = 422
+
+
+class InconsistentConfirmation(DomainError):
     status_code = 409
 
 
@@ -363,3 +373,283 @@ def get_manifest(conn: sqlite3.Connection, manifest_id: str) -> dict | None:
         "status": "published",
         "items": [r["scan_id"] for r in items],
     }
+
+
+# ---------------------------------------------------------------------------
+# 逐字对齐复核
+# ---------------------------------------------------------------------------
+
+def _review_row(conn: sqlite3.Connection, review_id: str) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT review_id, manifest_id, scan_id, source_text, draft_text, created_at"
+        " FROM reviews WHERE review_id = ?",
+        (review_id,),
+    ).fetchone()
+    if row is None:
+        raise NotFound(f"复核号 {review_id} 不存在")
+    return row
+
+
+def _confirmations(conn: sqlite3.Connection, review_id: str) -> list[sqlite3.Row]:
+    """一次查询取同一份已保存的确认集合（单条 SELECT）。"""
+    return conn.execute(
+        "SELECT position, draft_position, updated_at FROM review_confirmations"
+        " WHERE review_id = ? ORDER BY position",
+        (review_id,),
+    ).fetchall()
+
+
+def _constraints(
+    confirmations: list[sqlite3.Row], exclude_position: int | None = None
+) -> tuple[dict[int, int], set[int]]:
+    """把 1 基确认转换为 0 基对齐约束；exclude_position 为 1 基原文位置。"""
+    aligned: dict[int, int] = {}
+    omitted: set[int] = set()
+    for row in confirmations:
+        position = row["position"]
+        if exclude_position is not None and position == exclude_position:
+            continue
+        if row["draft_position"] is None:
+            omitted.add(position - 1)
+        else:
+            aligned[position - 1] = row["draft_position"] - 1
+    return aligned, omitted
+
+
+def _option_payload(
+    source: str, draft: str, position0: int, draft_position0: int | None
+) -> dict:
+    """选项：识别稿位置为 1 基；漏识时 draft_position 为 null。"""
+    if draft_position0 is None:
+        return {
+            "draft_position": None,
+            "draft_char": None,
+            "kind": "omission",
+        }
+    return {
+        "draft_position": draft_position0 + 1,
+        "draft_char": draft[draft_position0],
+        "kind": (
+            "match"
+            if source[position0] == draft[draft_position0]
+            else "substitution"
+        ),
+    }
+
+
+def _review_state(
+    conn: sqlite3.Connection,
+    review: sqlite3.Row,
+    position: int | None = None,
+) -> dict:
+    """复核稿快照：原文 / 识别稿、最少编辑距离、确认与（可选）某位置选项。
+
+    position 为 1 基原文位置；选项按「保留别处确认、不计本处确认」计算，
+    每个选项都出现在某个全稿最少编辑对齐中。
+    """
+    source = review["source_text"]
+    draft = review["draft_text"]
+    confirmations = _confirmations(conn, review["review_id"])
+    alignment = Alignment(source, draft)
+
+    payload = {
+        "review_id": review["review_id"],
+        "manifest_id": review["manifest_id"],
+        "scan_id": review["scan_id"],
+        "source_text": source,
+        "draft_text": draft,
+        "source_length": len(source),
+        "draft_length": len(draft),
+        "edit_distance": alignment.distance,
+        "confirmations": [
+            {
+                "position": row["position"],
+                "draft_position": row["draft_position"],
+                "updated_at": row["updated_at"],
+            }
+            for row in confirmations
+        ],
+    }
+    if position is None:
+        return payload
+
+    if not 1 <= position <= len(source):
+        raise InvalidInput(
+            f"原文位置 {position} 超出范围（原文共 {len(source)} 个码点）"
+        )
+
+    position0 = position - 1
+    confirmed_row = next(
+        (row for row in confirmations if row["position"] == position), None
+    )
+    if confirmed_row is None:
+        confirmed = None
+    else:
+        stored = confirmed_row["draft_position"]
+        confirmed = _option_payload(
+            source, draft, position0, None if stored is None else stored - 1
+        )
+        confirmed["position"] = position
+
+    aligned, omitted = _constraints(confirmations, exclude_position=position)
+    option_positions = alignment.options(position0, aligned, omitted)
+
+    def to_public(index0: int | None) -> int | None:
+        return None if index0 is None else index0 + 1
+
+    payload.update(
+        {
+            "position": position,
+            "source_char": source[position0],
+            # 本处已确认的选择（未确认则为 null）
+            "confirmed": confirmed,
+            # 保留别处确认时，本位置仍可能对应的全部识别稿位置（1 基，
+            # null 表示可判作漏识）；按识别稿位置升序，漏识排最后。
+            "option_positions": [to_public(p) for p in option_positions],
+            # 同上，附字符与类型，便于直接展示
+            "options": [
+                _option_payload(source, draft, position0, option)
+                for option in option_positions
+            ],
+            "omission_possible": None in option_positions,
+        }
+    )
+    return payload
+
+
+def _new_review_id(conn: sqlite3.Connection) -> str:
+    while True:
+        review_id = "REV-" + uuid.uuid4().hex[:12].upper()
+        exists = conn.execute(
+            "SELECT 1 FROM reviews WHERE review_id = ?", (review_id,)
+        ).fetchone()
+        if exists is None:
+            return review_id
+
+
+def create_review(
+    conn: sqlite3.Connection,
+    manifest_id: str,
+    scan_id: str,
+    source_text: str,
+    draft_text: str,
+) -> tuple[str, bool]:
+    """按清单号与清单内件号保存人工原文及识别稿，发复核号。
+
+    同一（清单号, 件号）只发一个复核号：文本相同则幂等返回原复核号，
+    文本不同则拒绝，避免同一件号出现两份互相矛盾的原文/识别稿。
+    """
+    manifest = conn.execute(
+        "SELECT 1 FROM manifests WHERE manifest_id = ?", (manifest_id,)
+    ).fetchone()
+    if manifest is None:
+        raise NotFound(f"清单 {manifest_id} 不存在")
+    item = conn.execute(
+        "SELECT 1 FROM manifest_items WHERE manifest_id = ? AND scan_id = ?",
+        (manifest_id, scan_id),
+    ).fetchone()
+    if item is None:
+        raise NotFound(f"件号 {scan_id} 不在清单 {manifest_id} 内")
+    for name, text in (("原文", source_text), ("识别稿", draft_text)):
+        if len(text) > MAX_CODEPOINTS:
+            raise InvalidInput(
+                f"{name}超过 {MAX_CODEPOINTS} 个 Unicode 码点"
+            )
+
+    existing = conn.execute(
+        "SELECT review_id, source_text, draft_text FROM reviews"
+        " WHERE manifest_id = ? AND scan_id = ?",
+        (manifest_id, scan_id),
+    ).fetchone()
+    if existing is not None:
+        if (
+            existing["source_text"] != source_text
+            or existing["draft_text"] != draft_text
+        ):
+            raise EvidenceMismatch(
+                f"件号 {scan_id} 已有复核号 {existing['review_id']}，文本不同不能覆盖"
+            )
+        return existing["review_id"], False
+
+    review_id = _new_review_id(conn)
+    conn.execute(
+        "INSERT INTO reviews"
+        " (review_id, manifest_id, scan_id, source_text, draft_text, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (review_id, manifest_id, scan_id, source_text, draft_text, _now()),
+    )
+    return review_id, True
+
+
+def get_review(conn: sqlite3.Connection, review_id: str) -> dict:
+    review = _review_row(conn, review_id)
+    return _review_state(conn, review)
+
+
+def query_review_position(
+    conn: sqlite3.Connection, review_id: str, position: int
+) -> dict:
+    """凭复核号查原文某位置：本处已确认的选择 + 保留别处确认时的全部选项。
+
+    只读单份确认快照，不枚举对齐方案。
+    """
+    review = _review_row(conn, review_id)
+    return _review_state(conn, review, position=position)
+
+
+def save_confirmation(
+    conn: sqlite3.Connection,
+    review_id: str,
+    position: int,
+    draft_position: int | None,
+) -> tuple[dict, bool]:
+    """确认或改判某原文位置。
+
+    draft_position 为 1 基识别稿位置，null 表示判为漏识。
+    新选择必须与当时别处的确认落在同一个全稿最少编辑对齐中，否则抛出
+    InconsistentConfirmation（409），不写入任何确认；事务内其他失败同样
+    回滚，已有确认保持不变。
+    """
+    review = _review_row(conn, review_id)
+    source, draft = review["source_text"], review["draft_text"]
+    if not 1 <= position <= len(source):
+        raise InvalidInput(
+            f"原文位置 {position} 超出范围（原文共 {len(source)} 个码点）"
+        )
+    if draft_position is not None and not 1 <= draft_position <= len(draft):
+        raise InvalidInput(
+            f"识别稿位置 {draft_position} 超出范围"
+            f"（识别稿共 {len(draft)} 个码点）"
+        )
+
+    position0 = position - 1
+    draft_position0 = None if draft_position is None else draft_position - 1
+    confirmations = _confirmations(conn, review_id)
+    aligned, omitted = _constraints(confirmations, exclude_position=position)
+    if draft_position0 is None:
+        omitted.add(position0)
+    else:
+        aligned[position0] = draft_position0
+
+    alignment = Alignment(source, draft)
+    if not alignment.feasible(aligned, omitted):
+        raise InconsistentConfirmation(
+            f"位置 {position} 的新选择与别处确认无法落在同一个"
+            f"全稿最少编辑对齐中（最少编辑距离 {alignment.distance}）",
+            position=position,
+        )
+
+    existed = conn.execute(
+        "SELECT 1 FROM review_confirmations WHERE review_id = ? AND position = ?",
+        (review_id, position),
+    ).fetchone() is not None
+    conn.execute(
+        "INSERT INTO review_confirmations"
+        " (review_id, position, draft_position, updated_at)"
+        " VALUES (?, ?, ?, ?)"
+        " ON CONFLICT (review_id, position) DO UPDATE SET"
+        " draft_position = excluded.draft_position,"
+        " updated_at = excluded.updated_at",
+        (review_id, position, draft_position, _now()),
+    )
+    return _review_state(conn, review, position=position), not existed

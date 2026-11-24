@@ -33,6 +33,11 @@ python -m pytest tests/                # 运行测试（需额外安装 pytest h
 | GET | `/same-page-links` | 列出全部同页判定（含已撤回） |
 | POST | `/manifests` | 提交评测件号清单：有冲突退回（409），无冲突发布并发清单号（201） |
 | GET | `/manifests/{manifest_id}` | 凭清单号查询：无冲突供出原清单；有冲突只返回冲突的评测件号与训练件号 |
+| POST | `/reviews` | 按清单号 + 清单内件号提交人工原文及识别稿，保存后发复核号（201） |
+| GET | `/reviews/{review_id}` | 凭复核号查询全文、最少编辑距离与已确认选择 |
+| GET | `/reviews/{review_id}/positions/{position}` | 凭复核号查原文某位置：已确认选择 + 全部可行识别稿位置 |
+| PUT | `/reviews/{review_id}/positions/{position}` | 确认或改判某位置（`draft_position` 为 null 即判为漏识） |
+| POST | `/reviews/{review_id}/confirmations` | 确认的等价写法：位置放在请求体的 `position` 中 |
 
 ### 典型流程
 
@@ -64,6 +69,48 @@ curl localhost:8000/manifests/MFT-XXXXXXXXXXXX
 curl -X DELETE localhost:8000/same-page-links/E-1
 ```
 
+### 逐字对齐复核
+
+人工原文与 OCR 识别稿存在重复字时，某个漏识位置往往有多种解释。复核 API
+给出「与全稿最少编辑对齐相容」的全部候选，复核员逐位确认：
+
+```bash
+# 1. 按清单号与件号保存两份文本，发复核号（每稿最多 500 个 Unicode 码点）
+curl -X POST localhost:8000/reviews -H 'Content-Type: application/json' \
+     -d '{"manifest_id": "MFT-...", "scan_id": "P-300",
+          "source_text": "啊啊啊", "draft_text": "啊啊"}'
+# 201 {"review_id": "REV-XXXXXXXXXXXX", "created": true}
+
+# 2. 查原文第 2 个码点：本处已确认的选择，以及别处确认不变时仍可能的
+#    全部识别稿位置（1 基，null 表示判为漏识）；每个选项都出现在某种
+#    全稿最少编辑对齐中
+curl localhost:8000/reviews/REV-XXXXXXXXXXXX/positions/2
+# {"position": 2, "source_char": "啊", "confirmed": null,
+#  "option_positions": [1, 2, null],
+#  "options": [{"draft_position": 1, "kind": "match"},
+#              {"draft_position": 2, "kind": "match"},
+#              {"draft_position": null, "kind": "omission"}],
+#  "omission_possible": true, ...}
+
+# 3. 确认 / 改判。新选择必须与当时别处确认同处一种最少编辑对齐，
+#    否则 409 退回且不改变已有确认
+curl -X PUT localhost:8000/reviews/REV-XXXXXXXXXXXX/positions/2 \
+     -H 'Content-Type: application/json' -d '{"draft_position": null}'
+```
+
+设计要点：
+
+- **不枚举对齐方案**：先用前向 / 后向距离矩阵求最少编辑距离 `d`；一条边
+  落在某个最优对齐上当且仅当 `前向[起点] + 边权 + 后向[终点] == d`。据此
+  在最优对齐 DAG 上做一次 O(m·n) 约束可达性推进，即得选项全集，或判定新
+  选择能否与别处确认共存。
+- **同一份确认快照**：一次查询只用一条 SELECT 取回该复核号的全部确认，排除
+  本位置自身后作为约束，因此返回的选项与「保留别处确认」严格一致。
+- **原子写入**：确认与查询状态在同一事务内；不一致（409）或写入失败整体回滚，
+  已有确认保持不变。同一（清单号, 件号）只发一个复核号，文本不同拒绝覆盖。
+- 插入、删除、替换各计一步；位置一律 1 基；码点计数用 Python `len(str)`
+  （非 BMP 字符也按一个码点计）。
+
 ## 设计说明
 
 - **同页关系增量物化**：`scan_components` 表维护每个件号所属的连通分量。
@@ -81,9 +128,10 @@ curl -X DELETE localhost:8000/same-page-links/E-1
 
 ```
 app/
-  main.py    # FastAPI 路由
-  store.py   # 领域逻辑：分量维护、冲突物化、清单发布
-  db.py      # SQLite 连接、schema、写事务
+  main.py       # FastAPI 路由
+  store.py      # 领域逻辑：分量维护、冲突物化、清单发布、逐字复核确认
+  alignment.py  # 逐字对齐：距离矩阵、最优边判定、约束可达选项
+  db.py         # SQLite 连接、schema、写事务
 tests/test_api.py
 Dockerfile / docker-compose.yml
 ```

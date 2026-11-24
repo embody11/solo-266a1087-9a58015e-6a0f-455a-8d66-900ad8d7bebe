@@ -6,7 +6,7 @@ import os
 
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from . import db, store
 
@@ -52,6 +52,60 @@ class ManifestIn(BaseModel):
     @classmethod
     def _check(cls, v: list[str]) -> list[str]:
         return [_non_empty(item) for item in v]
+
+
+class ReviewIn(BaseModel):
+    # 同时接受人工原文/识别稿的常见字段名，输出仍为 source_text / draft_text
+    model_config = ConfigDict(populate_by_name=True)
+
+    manifest_id: str = Field(
+        min_length=1, max_length=256,
+        validation_alias=AliasChoices("manifest_id", "manifest"),
+    )
+    scan_id: str = Field(
+        min_length=1, max_length=256,
+        validation_alias=AliasChoices("scan_id", "item", "item_id", "scan"),
+    )
+    source_text: str = Field(
+        validation_alias=AliasChoices(
+            "source_text", "source", "original_text", "original",
+            "human_text", "human", "ground_truth", "truth",
+        ),
+    )
+    draft_text: str = Field(
+        validation_alias=AliasChoices(
+            "draft_text", "draft", "ocr_text", "ocr", "recognized_text",
+            "ocr_result", "machine_text",
+        ),
+    )
+
+    @field_validator("manifest_id", "scan_id")
+    @classmethod
+    def _check(cls, v: str) -> str:
+        return _non_empty(v)
+
+
+class ConfirmationIn(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    position: int | None = Field(default=None, ge=1)
+    draft_position: int | None = Field(
+        default=None, ge=1,
+        validation_alias=AliasChoices(
+            "draft_position", "ocr_position", "recognized_position"
+        ),
+    )
+    omitted: bool | None = Field(
+        default=None,
+        validation_alias=AliasChoices("omitted", "is_omission", "missing"),
+    )
+
+
+def _resolve_draft_position(body: ConfirmationIn) -> int | None:
+    """把「显式 null（判为漏识）」与 omitted 标志统一成 draft_position。"""
+    if body.omitted is True:
+        return None
+    return body.draft_position
 
 
 def create_app(db_path: str) -> FastAPI:
@@ -140,6 +194,81 @@ def create_app(db_path: str) -> FastAPI:
         if result is None:
             raise store.NotFound(f"清单 {manifest_id} 不存在")
         return result
+
+    # -- 逐字对齐复核 -------------------------------------------------------
+
+    @app.post("/reviews", status_code=201)
+    def post_review(body: ReviewIn, response: Response, conn=conn_dep):
+        """按清单号与清单内件号提交人工原文及识别稿，保存后发复核号。
+
+        同一（清单号, 件号）文本相同时幂等返回原复核号（200）；文本不同
+        不能覆盖已有复核稿（409）。
+        """
+        with db.write_tx(conn):
+            review_id, created = store.create_review(
+                conn,
+                body.manifest_id,
+                body.scan_id,
+                body.source_text,
+                body.draft_text,
+            )
+        if not created:
+            response.status_code = 200
+        return {"review_id": review_id, "created": created}
+
+    @app.get("/reviews/{review_id}")
+    def get_review(review_id: str, conn=conn_dep):
+        """凭复核号查询复核稿全文、最少编辑距离与已确认的选择。"""
+        return store.get_review(conn, review_id)
+
+    @app.get("/reviews/{review_id}/positions/{position}")
+    def get_review_position(review_id: str, position: int, conn=conn_dep):
+        """凭复核号查原文某位置（1 基）。
+
+        返回本处已确认的选择，并列出保留别处确认时仍可能对应的全部识别稿
+        位置（含错认），漏识也作为选项；每个选项都出现在某个全稿最少编辑
+        对齐中。只读同一份已保存的确认，不枚举对齐方案。
+        """
+        return store.query_review_position(conn, review_id, position)
+
+    def _save(review_id: str, position: int, body: ConfirmationIn, response, conn):
+        if body.position is not None and body.position != position:
+            raise store.InvalidInput("路径位置与请求体的 position 不一致")
+        draft_position = _resolve_draft_position(body)
+        with db.write_tx(conn):
+            state, created = store.save_confirmation(
+                conn, review_id, position, draft_position
+            )
+        if not created:
+            response.status_code = 200
+        return state
+
+    @app.put("/reviews/{review_id}/positions/{position}", status_code=201)
+    def put_review_position(
+        review_id: str,
+        position: int,
+        body: ConfirmationIn,
+        response: Response,
+        conn=conn_dep,
+    ):
+        """确认或改判原文某位置。draft_position 为 null 表示判为漏识。
+
+        新选择必须与当时别处的确认落在同一个全稿最少编辑对齐中，否则退回
+        （409）且不改变已有确认。
+        """
+        return _save(review_id, position, body, response, conn)
+
+    @app.post("/reviews/{review_id}/confirmations", status_code=201)
+    def post_review_confirmation(
+        review_id: str,
+        body: ConfirmationIn,
+        response: Response,
+        conn=conn_dep,
+    ):
+        """确认的另一种写法：位置放在请求体中（与 PUT 等价）。"""
+        if body.position is None:
+            raise store.InvalidInput("缺少 position")
+        return _save(review_id, body.position, body, response, conn)
 
     return app
 

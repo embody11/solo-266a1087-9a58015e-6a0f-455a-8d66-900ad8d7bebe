@@ -62,6 +62,27 @@ CREATE TABLE IF NOT EXISTS conflicts (
     PRIMARY KEY (manifest_id, eval_scan_id, training_scan_id)
 );
 CREATE INDEX IF NOT EXISTS idx_conflicts_eval ON conflicts(eval_scan_id);
+
+-- 逐字对齐复核稿：清单内每个件号一份人工原文 / OCR 识别稿
+CREATE TABLE IF NOT EXISTS reviews (
+    review_id   TEXT PRIMARY KEY,
+    manifest_id TEXT NOT NULL REFERENCES manifests(manifest_id),
+    scan_id     TEXT NOT NULL,
+    source_text TEXT NOT NULL,
+    draft_text  TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    UNIQUE (manifest_id, scan_id)
+);
+
+-- 复核员逐位确认。position 是原文 1 基位置；
+-- draft_position 是识别稿 1 基位置，NULL 表示本处判为漏识（识别稿中缺失）。
+CREATE TABLE IF NOT EXISTS review_confirmations (
+    review_id      TEXT NOT NULL REFERENCES reviews(review_id),
+    position       INTEGER NOT NULL,
+    draft_position INTEGER,
+    updated_at     TEXT NOT NULL,
+    PRIMARY KEY (review_id, position)
+);
 """
 
 
